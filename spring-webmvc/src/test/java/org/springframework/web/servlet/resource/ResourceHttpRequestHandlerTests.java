@@ -27,6 +27,8 @@ import org.hamcrest.Matchers;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.springframework.cache.Cache;
+import org.springframework.cache.concurrent.ConcurrentMapCache;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
@@ -582,6 +584,50 @@ public class ResourceHttpRequestHandlerTests {
 		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, "not-there.css");
 		this.handler.handleRequest(this.request, this.response);
 		assertEquals(HttpStatus.NOT_FOUND.value(), this.response.getStatus());
+	}
+
+	@Test
+	public void resourceCacheSharedBetweenHandlersWithDifferentLocations() throws Exception {
+		Cache sharedCache = new ConcurrentMapCache("resourceCache");
+		ResourceHttpRequestHandler publicHandler =
+				createCachingHandler(sharedCache, new ClassPathResource("testalternatepath/", getClass()));
+		ResourceHttpRequestHandler otherHandler =
+				createCachingHandler(sharedCache, new ClassPathResource("test/", getClass()));
+
+		// "bar.css" exists in both locations with different content
+		MockHttpServletResponse response = handleWith(publicHandler, "bar.css");
+		assertEquals(200, response.getStatus());
+		assertEquals("fail", response.getContentAsString());
+
+		response = handleWith(otherHandler, "bar.css");
+		assertEquals(200, response.getStatus());
+		assertEquals("h2 { color:white; }", response.getContentAsString());
+
+		// "baz.css" only exists in "testalternatepath/"
+		response = handleWith(publicHandler, "baz.css");
+		assertEquals(200, response.getStatus());
+		assertEquals("h1 { color:red; }", response.getContentAsString());
+
+		response = handleWith(otherHandler, "baz.css");
+		assertEquals(HttpStatus.NOT_FOUND.value(), response.getStatus());
+		assertEquals("", response.getContentAsString());
+	}
+
+	private ResourceHttpRequestHandler createCachingHandler(Cache cache, Resource location) throws Exception {
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(location));
+		handler.setResourceResolvers(Arrays.asList(new CachingResourceResolver(cache), new PathResourceResolver()));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+		return handler;
+	}
+
+	private MockHttpServletResponse handleWith(ResourceHttpRequestHandler handler, String path) throws Exception {
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "");
+		request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, path);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		handler.handleRequest(request, response);
+		return response;
 	}
 
 	@Test

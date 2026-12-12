@@ -16,8 +16,14 @@
 
 package org.springframework.web.servlet.resource;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.zip.GZIPOutputStream;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -41,6 +47,8 @@ public class CachingResourceResolverTests {
 
 	private Cache cache;
 
+	private CachingResourceResolver cachingResolver;
+
 	private ResourceResolverChain chain;
 
 	private List<Resource> locations;
@@ -52,7 +60,9 @@ public class CachingResourceResolverTests {
 		this.cache = new ConcurrentMapCache("resourceCache");
 
 		List<ResourceResolver> resolvers = new ArrayList<>();
-		resolvers.add(new CachingResourceResolver(this.cache));
+		this.cachingResolver = new CachingResourceResolver(this.cache);
+		resolvers.add(this.cachingResolver);
+		resolvers.add(new GzipResourceResolver());
 		resolvers.add(new PathResourceResolver());
 		this.chain = new DefaultResourceResolverChain(resolvers);
 
@@ -74,7 +84,7 @@ public class CachingResourceResolverTests {
 	public void resolveResourceInternalFromCache() {
 
 		Resource expected = Mockito.mock(Resource.class);
-		this.cache.put(CachingResourceResolver.RESOLVED_RESOURCE_CACHE_KEY_PREFIX + "bar.css", expected);
+		this.cache.put(this.cachingResolver.computeKey(null, "bar.css", this.locations), expected);
 
 		String file = "bar.css";
 		Resource actual = this.chain.resolveResource(null, file, this.locations);
@@ -110,26 +120,51 @@ public class CachingResourceResolverTests {
 	}
 
 	@Test
-	public void resolveResourceAcceptEncodingInCacheKey() {
+	public void resolveResourceAcceptEncodingInCacheKey() throws IOException {
 		String file = "bar.css";
+		File gzFile = createGzippedFile(file);
 
-		MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
-		request.addHeader("Accept-Encoding", "gzip");
-		Resource expected = this.chain.resolveResource(request, file, this.locations);
-		String cacheKey = CachingResourceResolver.RESOLVED_RESOURCE_CACHE_KEY_PREFIX + file + "+encoding=gzip";
+		try {
+			// 1. Resolve plain resource
 
-		assertEquals(expected, this.cache.get(cacheKey).get());
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
+			this.chain.resolveResource(request, file, this.locations);
+
+			Resource actual = getFromResourceCache(request, file);
+			assertEquals("bar.css", actual.getFile().getName());
+
+			// 2. Resolve with Accept-Encoding
+
+			request = new MockHttpServletRequest("GET", file);
+			request.addHeader("Accept-Encoding", "gzip ; a=b  , deflate ,  br  ; c=d ");
+			this.chain.resolveResource(request, file, this.locations);
+
+			actual = getFromResourceCache(request, file);
+			assertEquals("bar.css.gz", actual.getFile().getName());
+
+			// 3. Resolve with Accept-Encoding but no matching codings
+
+			request = new MockHttpServletRequest("GET", file);
+			request.addHeader("Accept-Encoding", "deflate");
+			this.chain.resolveResource(request, file, this.locations);
+
+			actual = getFromResourceCache(request, file);
+			assertEquals("bar.css", actual.getFile().getName());
+		}
+		finally {
+			Files.deleteIfExists(gzFile.toPath());
+		}
 	}
 
 	@Test
-	public void resolveResourceNoAcceptEncodingInCacheKey() {
+	public void resolveResourceNoAcceptEncodingInCacheKey() throws IOException {
 		String file = "bar.css";
 
 		MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
-		Resource expected = this.chain.resolveResource(request, file, this.locations);
-		String cacheKey = CachingResourceResolver.RESOLVED_RESOURCE_CACHE_KEY_PREFIX + file;
+		this.chain.resolveResource(request, file, this.locations);
 
-		assertEquals(expected, this.cache.get(cacheKey).get());
+		Resource actual = getFromResourceCache(request, file);
+		assertEquals("bar.css", actual.getFile().getName());
 	}
 
 	@Test
@@ -181,15 +216,62 @@ public class CachingResourceResolverTests {
 	public void resolveResourceMatchingEncoding() {
 		Resource resource = Mockito.mock(Resource.class);
 		Resource gzResource = Mockito.mock(Resource.class);
-		this.cache.put(CachingResourceResolver.RESOLVED_RESOURCE_CACHE_KEY_PREFIX + "bar.css", resource);
-		this.cache.put(CachingResourceResolver.RESOLVED_RESOURCE_CACHE_KEY_PREFIX + "bar.css+encoding=gzip", gzResource);
 
 		MockHttpServletRequest request = new MockHttpServletRequest("GET", "bar.css");
-		assertSame(resource, this.chain.resolveResource(request,"bar.css", this.locations));
+		this.cache.put(this.cachingResolver.computeKey(request, "bar.css", this.locations), resource);
 
-		request = new MockHttpServletRequest("GET", "bar.css");
-		request.addHeader("Accept-Encoding", "gzip");
-		assertSame(gzResource, this.chain.resolveResource(request, "bar.css", this.locations));
+		MockHttpServletRequest gzipRequest = new MockHttpServletRequest("GET", "bar.css");
+		gzipRequest.addHeader("Accept-Encoding", "gzip");
+		this.cache.put(this.cachingResolver.computeKey(gzipRequest, "bar.css", this.locations), gzResource);
+
+		assertSame(resource, this.chain.resolveResource(request, "bar.css", this.locations));
+		assertSame(gzResource, this.chain.resolveResource(gzipRequest, "bar.css", this.locations));
+	}
+
+	@Test
+	public void shareCacheBetweenResourceLocations() {
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "bar.css");
+
+		List<Resource> firstLocations = Collections.singletonList(new ClassPathResource("testalternatepath/", getClass()));
+		Resource firstResource = this.chain.resolveResource(request, "bar.css", firstLocations);
+
+		List<Resource> secondLocations = Collections.singletonList(new ClassPathResource("test/", getClass()));
+		Resource secondResource = this.chain.resolveResource(request, "bar.css", secondLocations);
+
+		assertNotSame(firstResource, secondResource);
+		assertEquals(new ClassPathResource("testalternatepath/bar.css", getClass()), firstResource);
+		assertEquals(new ClassPathResource("test/bar.css", getClass()), secondResource);
+	}
+
+	@Test
+	public void resolveResourceCachedForOtherLocationsIsNotServed() {
+		// "baz.css" only exists in "testalternatepath/", not in "test/"
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "baz.css");
+
+		List<Resource> otherLocations = Collections.singletonList(new ClassPathResource("testalternatepath/", getClass()));
+		Resource otherResource = this.chain.resolveResource(request, "baz.css", otherLocations);
+		assertNotNull(otherResource);
+
+		assertNull(this.chain.resolveResource(request, "baz.css", this.locations));
+		assertNull(this.chain.resolveResource(null, "baz.css", this.locations));
+	}
+
+
+	private Resource getFromResourceCache(MockHttpServletRequest request, String file) {
+		String cacheKey = this.cachingResolver.computeKey(request, file, this.locations);
+		return this.cache.get(cacheKey, Resource.class);
+	}
+
+	private File createGzippedFile(String filePath) throws IOException {
+		Resource location = new ClassPathResource("test/", getClass());
+		File file = location.createRelative(filePath).getFile();
+		File gzFile = new File(file.getAbsolutePath() + ".gz");
+		Files.deleteIfExists(gzFile.toPath());
+		try (GZIPOutputStream out = new GZIPOutputStream(new FileOutputStream(gzFile))) {
+			out.write(Files.readAllBytes(file.toPath()));
+		}
+		gzFile.deleteOnExit();
+		return gzFile;
 	}
 
 }
