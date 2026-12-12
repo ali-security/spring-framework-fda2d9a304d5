@@ -133,6 +133,51 @@ public class CachingResourceResolverTests {
 	}
 
 	@Test
+	public void resolveResourceAcceptEncodingInCacheKeyIsParsed() {
+		String file = "bar.css";
+		CachingResourceResolver cachingResolver = new CachingResourceResolver(this.cache);
+
+		for (String acceptEncoding : new String[] {"GZIP", "Gzip", "deflate, gzip;q=1.0", " br , gzip "}) {
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
+			request.addHeader("Accept-Encoding", acceptEncoding);
+			String cacheKey = cachingResolver.computeKey(request, file);
+
+			assertTrue("Expected gzip in cache key for Accept-Encoding [" + acceptEncoding + "]: " + cacheKey,
+					cacheKey.endsWith("+encoding=gzip"));
+		}
+	}
+
+	@Test
+	public void resolveResourceGzipSubstringNotInCacheKey() {
+		String file = "bar.css";
+		CachingResourceResolver cachingResolver = new CachingResourceResolver(this.cache);
+
+		for (String acceptEncoding : new String[] {"xgzip", "gzipx", "x-gzip-compat", "deflate, notgzip;q=1.0"}) {
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
+			request.addHeader("Accept-Encoding", acceptEncoding);
+			String cacheKey = cachingResolver.computeKey(request, file);
+
+			assertFalse("Expected no gzip in cache key for Accept-Encoding [" + acceptEncoding + "]: " + cacheKey,
+					cacheKey.endsWith("+encoding=gzip"));
+		}
+	}
+
+	@Test
+	public void resolveResourceCacheKeyMatchesGzipResolution() {
+		CachingResourceResolver cachingResolver = new CachingResourceResolver(this.cache);
+
+		for (String acceptEncoding : new String[] {"gzip", "GZIP", "deflate, gzip;q=1.0", "xgzip", "gzipx", ""}) {
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", "bar.css");
+			request.addHeader("Accept-Encoding", acceptEncoding);
+			boolean gzipAccepted = GzipResourceResolver.parseAcceptEncoding(request).contains("gzip");
+			String cacheKey = cachingResolver.computeKey(request, "bar.css");
+
+			assertEquals("Cache key [" + cacheKey + "] disagrees with gzip resolution for Accept-Encoding [" +
+					acceptEncoding + "]", gzipAccepted, cacheKey.endsWith("+encoding=gzip"));
+		}
+	}
+
+	@Test
 	public void resolveResourceMatchingEncoding() {
 		Resource resource = Mockito.mock(Resource.class);
 		Resource gzResource = Mockito.mock(Resource.class);
